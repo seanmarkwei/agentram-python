@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentram-sdk"
+version = "0.1.0"
+description = "Persistent memory for AI agents in two API calls. The official Python SDK for AgentRAM."
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "Sean Markwei", email = "hello@agentram.dev" }]
+keywords = ["ai", "agents", "memory", "llm", "agentram", "persistent-memory"]
+dependencies = []  # zero third-party dependencies, standard library only
+
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.urls]
+Homepage = "https://agentram.dev"
+Documentation = "https://agentram.dev/docs.html"
+Source = "https://github.com/seanmarkwei/agentram-python"
+
+[tool.hatch.build.targets.wheel]
+packages = ["agentram"]
