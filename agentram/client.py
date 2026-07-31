@@ -13,12 +13,25 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
-from .errors import AgentRAMError, NotFoundError, ServerError, RateLimitError, error_for
+from .errors import (
+    AgentRAMError,
+    ConflictError,
+    NotFoundError,
+    ServerError,
+    RateLimitError,
+    error_for,
+)
 
-__all__ = ["AgentRAM"]
+__all__ = ["AgentRAM", "LAST_WRITE_WINS"]
 
 DEFAULT_BASE_URL = "https://api.agentram.dev"
-__version__ = "0.1.0"
+__version__ = "0.2.0"
+
+#: The only value ``resolve=`` accepts on :meth:`AgentRAM.current`. Deliberately
+#: spelled out: it is last-write-wins, with last-write-wins's failure mode, and
+#: nobody should opt into that by accident. Use the constant to avoid a typo,
+#: which the server rejects rather than quietly ignoring.
+LAST_WRITE_WINS = "last-write-wins"
 
 # A "memory record" as returned by list()/search():
 # {"key": str, "value": str, "created_at": str, "expires_at": Optional[str]}
@@ -159,6 +172,210 @@ class AgentRAM:
         return data if isinstance(data, list) else []
 
     # ------------------------------------------------------------------ #
+    # Temporal memory: assertions                                        #
+    # ------------------------------------------------------------------ #
+    # Assertions are an append-only log for facts that change over time. Where
+    # store()/recall() overwrite in place and keep no history, an assertion
+    # records who wrote a value, when, and which earlier value it replaced.
+    #
+    # This is a separate keyspace from store()/recall(). An assertion named
+    # "invoice_number" and a memory named "invoice_number" are unrelated and do
+    # not see each other.
+
+    def assert_fact(
+        self,
+        key: str,
+        value: str,
+        *,
+        supersedes: Optional[str] = None,
+        valid_until: Optional[str] = None,
+        ttl_days: Optional[int] = None,
+        written_by: Optional[str] = None,
+        context: Optional[str] = None,
+        agent_id: Optional[str] = None,
+    ) -> Record:
+        """Record a fact as a new assertion. Costs 1 credit.
+
+        Pass ``supersedes`` with the ``assertion_id`` of the assertion this one
+        replaces. Without it, the write simply appends: if something is already
+        live for this key, the key becomes *contested* and the next read raises
+        :class:`ConflictError` rather than guessing between them.
+
+        Most of the time you want :meth:`update_fact`, which links the supersede
+        for you. Use this directly when you already know the ``assertion_id``,
+        which is the case when resolving a conflict.
+
+        ``written_by`` and ``context`` are free-form provenance: an agent name
+        and a project or session tag. ``valid_until`` (an ISO 8601 instant) or
+        ``ttl_days`` (a rolling window) set when the fact stops being true. Give
+        one or the other, never both.
+
+        Returns the created assertion, including its ``assertion_id``.
+        """
+        body: Dict[str, Any] = {
+            "agent_id": self._agent(agent_id),
+            "key": key,
+            "value": value,
+        }
+        if supersedes is not None:
+            body["supersedes"] = supersedes
+        if valid_until is not None:
+            body["valid_until"] = valid_until
+        if ttl_days is not None:
+            body["ttl_days"] = ttl_days
+        if written_by is not None:
+            body["written_by"] = written_by
+        if context is not None:
+            body["context"] = context
+        return self._request("POST", "/assertion", body=body)
+
+    def update_fact(
+        self,
+        key: str,
+        value: str,
+        *,
+        valid_until: Optional[str] = None,
+        ttl_days: Optional[int] = None,
+        written_by: Optional[str] = None,
+        context: Optional[str] = None,
+        agent_id: Optional[str] = None,
+    ) -> Record:
+        """Replace whatever is current for this key. Costs 2 credits.
+
+        The everyday way to change a fact. It reads what is current, writes the
+        new value linked to it as a supersede, and falls back to a plain first
+        assertion when nothing is live yet. That link is what keeps the key from
+        becoming contested, so in the ordinary single-writer case you never see
+        a conflict at all.
+
+        Two credits because it is a read plus a write.
+
+        Raises :class:`ConflictError` in two cases, both of which need you:
+
+        * The key is *already* contested. Choosing a winner is not something
+          this method will do silently, so it hands you the competing
+          assertions to pick from.
+        * Another writer changed the key between the read and the write. Your
+          supersede target went stale. Call this again; the retry reads the new
+          current value.
+        """
+        aid = self._agent(agent_id)
+        try:
+            snapshot = self._request(
+                "GET", "/assertion", params={"agent_id": aid, "key": key}
+            )
+            supersedes = (
+                snapshot.get("assertion_id") if isinstance(snapshot, dict) else None
+            )
+        except NotFoundError:
+            # Nothing live yet, so this is the key's first assertion.
+            supersedes = None
+
+        return self.assert_fact(
+            key,
+            value,
+            supersedes=supersedes,
+            valid_until=valid_until,
+            ttl_days=ttl_days,
+            written_by=written_by,
+            context=context,
+            agent_id=aid,
+        )
+
+    def current(
+        self,
+        key: str,
+        *,
+        resolve: Optional[str] = None,
+        agent_id: Optional[str] = None,
+    ) -> Optional[Record]:
+        """Return the assertion that is currently true for this key. Costs 1 credit.
+
+        Returns ``None`` when nothing is live, either because the key was never
+        asserted, or it was retired, or it passed its ``valid_until``.
+
+        The returned record carries the value plus its provenance::
+
+            fact = ram.current("invoice_number")
+            fact["value"]         # '1043'
+            fact["written_by"]    # 'billing-agent'
+            fact["written_at"]    # '2026-07-31T...'
+            fact["assertion_id"]  # pass to assert_fact(supersedes=...)
+
+        Raises :class:`ConflictError` if the key is contested, rather than
+        picking one of the competing values. Pass ``resolve=LAST_WRITE_WINS`` to
+        accept the newest instead, which is safe to pass on every call: it does
+        nothing at all unless there is a real conflict.
+        """
+        params: Dict[str, Any] = {"agent_id": self._agent(agent_id), "key": key}
+        if resolve is not None:
+            params["resolve"] = resolve
+        try:
+            data = self._request("GET", "/assertion", params=params)
+        except NotFoundError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def retire(
+        self,
+        key: str,
+        *,
+        written_by: Optional[str] = None,
+        context: Optional[str] = None,
+        agent_id: Optional[str] = None,
+    ) -> bool:
+        """Mark a key as no longer true, with nothing replacing it. Costs 1 credit.
+
+        Use this when a fact stopped being the case and no new value took its
+        place. Afterwards :meth:`current` returns ``None``, but the history is
+        kept: the retirement is itself recorded as an assertion, with its own
+        ``written_by`` and timestamp, so you can always see who ended it and
+        when.
+
+        That is the difference from :meth:`delete`, which erases a flat memory
+        outright and leaves no trace.
+
+        Returns ``True`` if something was retired, ``False`` if nothing was live.
+        """
+        body: Dict[str, Any] = {"agent_id": self._agent(agent_id), "key": key}
+        if written_by is not None:
+            body["written_by"] = written_by
+        if context is not None:
+            body["context"] = context
+        try:
+            self._request("POST", "/assertion/retire", body=body)
+        except NotFoundError:
+            return False
+        return True
+
+    def history(
+        self,
+        key: str,
+        *,
+        limit: int = 50,
+        agent_id: Optional[str] = None,
+    ) -> List[Record]:
+        """Return every assertion ever written for this key, newest first. Costs 1 credit.
+
+        The audit trail: each entry carries its ``value``, ``state``
+        (``live``, ``superseded`` or ``retired``), the ``supersedes`` link to
+        the assertion it replaced, and its provenance. This is what turns
+        "why does the agent still think X?" into something you can read.
+
+        ``limit`` defaults to 50 (max 200). Getting exactly ``limit`` entries
+        back means there may be more, so raise the limit to see further.
+        """
+        data = self._request(
+            "GET",
+            "/assertion/history",
+            params={"agent_id": self._agent(agent_id), "key": key, "limit": limit},
+        )
+        if isinstance(data, dict):
+            found = data.get("assertions")
+            return found if isinstance(found, list) else []
+        return []
+
+    # ------------------------------------------------------------------ #
     # Account                                                            #
     # ------------------------------------------------------------------ #
     def credits(self) -> Optional[int]:
@@ -183,7 +400,8 @@ class AgentRAM:
         try:
             urllib.request.urlopen(req, timeout=timeout).read()
         except urllib.error.HTTPError as exc:  # pragma: no cover - network
-            raise error_for(exc.code, _extract_error(exc)) from None
+            message, payload = _extract_error(exc)
+            raise error_for(exc.code, message, payload=payload) from None
 
     # ------------------------------------------------------------------ #
     # Internals                                                          #
@@ -222,8 +440,8 @@ class AgentRAM:
                     raw = resp.read().decode("utf-8")
                 return self._parse(raw)
             except urllib.error.HTTPError as exc:
-                message = _extract_error(exc)
-                err = error_for(exc.code, message)
+                message, payload = _extract_error(exc)
+                err = error_for(exc.code, message, payload=payload)
                 if isinstance(err, (RateLimitError, ServerError)) and attempt < self.max_retries:
                     time.sleep(0.5 * (2 ** attempt))
                     attempt += 1
@@ -248,7 +466,7 @@ class AgentRAM:
             self._absorb_credits(payload["data"])
 
         if isinstance(payload, dict) and payload.get("success") is False:
-            raise error_for(0, payload.get("error", "Request failed."))
+            raise error_for(0, payload.get("error", "Request failed."), payload=payload)
         if isinstance(payload, dict) and "data" in payload:
             return payload["data"]
         return payload
@@ -261,12 +479,17 @@ class AgentRAM:
                     return
 
 
-def _extract_error(exc: "urllib.error.HTTPError") -> str:
-    """Pull the server's plain-language error message out of an HTTPError body."""
+def _extract_error(exc: "urllib.error.HTTPError") -> tuple:
+    """Pull the error message *and* the decoded body out of an HTTPError.
+
+    The body is returned as well as the message because a 409 carries the
+    competing assertions inside it. Keeping only the message would throw away
+    the very thing the caller needs to resolve the conflict.
+    """
     try:
         payload = json.loads(exc.read().decode("utf-8"))
-        if isinstance(payload, dict) and payload.get("error"):
-            return str(payload["error"])
+        if isinstance(payload, dict):
+            return (str(payload.get("error") or f"HTTP {exc.code}"), payload)
     except Exception:
         pass
-    return f"HTTP {exc.code}"
+    return (f"HTTP {exc.code}", {})

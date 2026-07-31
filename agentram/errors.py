@@ -16,6 +16,7 @@ __all__ = [
     "AuthError",
     "InsufficientCreditsError",
     "NotFoundError",
+    "ConflictError",
     "RateLimitError",
     "ServerError",
     "APIError",
@@ -52,6 +53,56 @@ class NotFoundError(AgentRAMError):
     """
 
 
+class ConflictError(AgentRAMError):
+    """409 - the assertion API could not give a single unambiguous answer.
+
+    Raised in two situations, told apart by whether :attr:`assertions` is
+    populated:
+
+    **A contested key** (from :meth:`AgentRAM.current`). Two or more live
+    assertions exist for the key and none supersedes the others, so returning
+    one of them would be a guess. :attr:`assertions` holds every competing
+    assertion, newest first, each with its ``assertion_id``, ``value``,
+    ``written_by``, ``written_at`` and ``context``. Resolve it by asserting a
+    new value that supersedes one of them::
+
+        try:
+            fact = ram.current("invoice_number")
+        except ConflictError as conflict:
+            for a in conflict.assertions:
+                print(a["value"], "written by", a["written_by"])
+            winner = conflict.assertions[0]          # newest
+            ram.assert_fact("invoice_number", "1044", supersedes=winner["assertion_id"])
+
+    **A stale supersede** (from :meth:`AgentRAM.assert_fact` or
+    :meth:`AgentRAM.update_fact`). The assertion you tried to supersede stopped
+    being current before your write landed, because someone else got there
+    first. :attr:`assertions` is empty. Re-read the key and try again.
+
+    If you would rather never see this on a read, pass
+    ``resolve=LAST_WRITE_WINS`` to :meth:`AgentRAM.current` to accept the newest
+    value. That is an explicit opt-in, and it carries last-write-wins's usual
+    caveats, which is exactly why it is not the default.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        assertions: Optional[list] = None,
+        key: Optional[str] = None,
+        agent_id: Optional[str] = None,
+    ):
+        super().__init__(message, status_code=status_code)
+        #: Competing live assertions, newest first. Empty for a stale supersede.
+        self.assertions = assertions or []
+        #: The key that is contested, when the server reported one.
+        self.key = key
+        #: The agent the contested key belongs to, when the server reported one.
+        self.agent_id = agent_id
+
+
 class RateLimitError(AgentRAMError):
     """429 - too many requests (the limit is 60 requests/minute per API key)."""
 
@@ -73,8 +124,27 @@ _STATUS_MAP = {
 }
 
 
-def error_for(status_code: int, message: str) -> AgentRAMError:
-    """Return the most specific error type for an HTTP status code."""
+def error_for(
+    status_code: int,
+    message: str,
+    *,
+    payload: Optional[dict] = None,
+) -> AgentRAMError:
+    """Return the most specific error type for an HTTP status code.
+
+    ``payload`` is the decoded response body, when there was one. A 409 carries
+    the competing assertions in it, and they would otherwise be lost, so this is
+    how they reach :class:`ConflictError`.
+    """
+    if status_code == 409:
+        conflict = (payload or {}).get("conflict") or {}
+        return ConflictError(
+            message,
+            status_code=409,
+            assertions=conflict.get("assertions") or [],
+            key=conflict.get("key"),
+            agent_id=conflict.get("agent_id"),
+        )
     if status_code in _STATUS_MAP:
         return _STATUS_MAP[status_code](message, status_code=status_code)
     if 500 <= status_code <= 599:

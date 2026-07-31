@@ -11,12 +11,13 @@ Quickstart
 Get an API key (1,000 free credits, no card) at https://agentram.dev
 """
 
-from .client import AgentRAM, __version__
+from .client import AgentRAM, LAST_WRITE_WINS, __version__
 from .errors import (
     AgentRAMError,
     APIError,
     AuthError,
     BadRequestError,
+    ConflictError,
     InsufficientCreditsError,
     NotFoundError,
     RateLimitError,
@@ -29,9 +30,11 @@ __all__ = [
     "APIError",
     "AuthError",
     "BadRequestError",
+    "ConflictError",
     "InsufficientCreditsError",
     "NotFoundError",
     "RateLimitError",
+    "LAST_WRITE_WINS",
     "ServerError",
     "__version__",
 ]
