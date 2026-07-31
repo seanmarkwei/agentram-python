@@ -9,6 +9,8 @@ alongside the existing flat store. Purely additive, nothing existing changes.
 - `update_fact()` replaces whatever is current, linking the supersede for you.
 - `current()` returns the assertion that is true now, with its provenance.
 - `retire()` ends a fact with no replacement, keeping it in the history.
+- `list_facts()` returns everything currently true for an agent, one entry per
+  key, with contested keys flagged rather than guessed.
 - `history()` returns the full chain for a key, newest first.
 - New `ConflictError` for contested keys, carrying every competing assertion so
   you can resolve it, plus `LAST_WRITE_WINS` for the explicit opt-out.

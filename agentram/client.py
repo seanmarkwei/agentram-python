@@ -348,6 +348,49 @@ class AgentRAM:
             return False
         return True
 
+    def list_facts(
+        self,
+        *,
+        resolve: Optional[str] = None,
+        limit: int = 50,
+        agent_id: Optional[str] = None,
+    ) -> List[Record]:
+        """Return everything currently true for an agent, one entry per key. Costs 1 credit.
+
+        The answer to "what does this agent know?". Each entry carries its
+        ``key``, ``value`` and provenance, plus ``assertion_id`` so you can
+        supersede it without fetching the key again.
+
+        A **contested** key (two live values, neither replacing the other) comes
+        back marked ``contested: True`` with **no value**, because guessing one
+        across a whole list is the same mistake as guessing on a single read::
+
+            for fact in ram.list_facts():
+                if fact["contested"]:
+                    print(fact["key"], "needs resolving")
+                else:
+                    print(fact["key"], "=", fact["value"])
+
+        To see which values are competing, read that one key with
+        :meth:`current`, which raises :class:`ConflictError` carrying them.
+
+        Pass ``resolve=LAST_WRITE_WINS`` to fill contested entries in with the
+        newest value instead. They stay marked ``contested`` so you can still
+        tell which ones were a judgement call.
+
+        Retired keys and keys past their ``valid_until`` do not appear at all.
+        ``limit`` defaults to 50 (max 200); getting exactly ``limit`` entries
+        back means there may be more.
+        """
+        params: Dict[str, Any] = {"agent_id": self._agent(agent_id), "limit": limit}
+        if resolve is not None:
+            params["resolve"] = resolve
+        data = self._request("GET", "/assertions", params=params)
+        if isinstance(data, dict):
+            found = data.get("assertions")
+            return found if isinstance(found, list) else []
+        return []
+
     def history(
         self,
         key: str,

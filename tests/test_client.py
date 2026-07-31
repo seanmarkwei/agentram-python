@@ -63,6 +63,7 @@ class ClientTests(unittest.TestCase):
             ("POST", BASE + "/assertion"): {"success": True, "data": {"assertion_id": "id-new", "key": "invoice", "value": "1044", "state": "live", "credits_remaining": 990}},
             ("GET", BASE + "/assertion"): {"success": True, "data": {"assertion_id": "id-old", "key": "invoice", "value": "1043", "written_by": "agent-a", "credits_remaining": 991}},
             ("POST", BASE + "/assertion/retire"): {"success": True, "data": {"assertion_id": "id-tomb", "state": "retired", "cleared": 1}},
+            ("GET", BASE + "/assertions"): {"success": True, "data": {"agent_id": "a", "assertions": [{"key": "tone", "value": "formal", "contested": False, "assertion_count": 1, "assertion_id": "id-a"}, {"key": "language", "contested": True, "assertion_count": 2}], "truncated": False}},
             ("GET", BASE + "/assertion/history"): {"success": True, "data": {"agent_id": "a", "key": "invoice", "assertions": [{"assertion_id": "id-new", "state": "live"}, {"assertion_id": "id-old", "state": "superseded"}], "truncated": False}},
         }
 
@@ -212,6 +213,22 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(len(chain), 2)
         self.assertEqual(chain[0]["state"], "live")
 
+
+
+    def test_list_facts_returns_entries_and_flags_contested(self):
+        with mock.patch("urllib.request.urlopen", self._urlopen):
+            facts = self.client().list_facts()
+        self.assertEqual(len(facts), 2)
+        self.assertEqual(facts[0]["value"], "formal")
+        # A contested entry is reported without a value rather than guessing.
+        self.assertTrue(facts[1]["contested"])
+        self.assertNotIn("value", facts[1])
+
+    def test_list_facts_passes_resolve_and_limit(self):
+        with mock.patch("urllib.request.urlopen", self._urlopen):
+            self.client().list_facts(resolve=LAST_WRITE_WINS, limit=10)
+        self.assertIn("resolve=last-write-wins", self.captured["url"])
+        self.assertIn("limit=10", self.captured["url"])
 
     def test_missing_agent_id_raises(self):
         with self.assertRaises(ValueError):

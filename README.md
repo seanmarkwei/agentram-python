@@ -56,6 +56,7 @@ ram.list_shared(ns["namespace_key"])
 ram.update_fact("invoice_number", "1044")   # replaces what's current (2 credits)
 ram.current("invoice_number")               # -> the assertion that is true now | None
 ram.retire("invoice_number")                # -> True | False (ends it, keeps the trail)
+ram.list_facts()                            # -> everything currently true, one per key
 ram.history("invoice_number")               # -> every version, newest first
 
 # Account
@@ -92,6 +93,23 @@ for a in ram.history("invoice_number"):
 `update_fact()` is the everyday call: it reads what is current and links the new
 value to it, so the chain stays intact. It costs 2 credits because it is a read
 plus a write.
+
+### Seeing everything at once
+
+`list_facts()` returns one entry per key, with the value and who wrote it:
+
+```python
+for fact in ram.list_facts():
+    if fact["contested"]:
+        print(fact["key"], "needs resolving")
+    else:
+        print(fact["key"], "=", fact["value"], "by", fact["written_by"])
+```
+
+A contested key comes back flagged and **without a value**, for the same reason
+`current()` refuses one: guessing across a list is the same mistake as guessing
+on a single read. Pass `resolve=LAST_WRITE_WINS` to fill those in with the
+newest value. Retired and expired keys do not appear.
 
 ### When two writers disagree
 
